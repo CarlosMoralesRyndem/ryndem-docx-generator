@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""
+md_to_docx.py — Convierte borrador .md al formato oficial .docx de Ryndem
+
+Uso:
+  python3 md_to_docx.py <borrador.md> <plantilla.docx> <salida.docx> "<subtitulo>"
+
+Ejemplo:
+  python3 md_to_docx.py REF-PQF2-ETL-001_limpio.md "Plantilla REF.docx" salida.docx "Inventario de Jobs SSIS y SQL Agent"
+"""
+
+import re
+import sys
+from pathlib import Path
+from docx import Document
+from docx.shared import Pt, RGBColor, Inches
+from docx.oxml.ns import qn
+from docx.oxml import OxmlElement
+
+NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+
+
+# ─── Utilidades XML ────────────────────────────────────────────────────────────
+
+def get_text_el(el):
+    return ''.join(r.text or '' for r in el.findall(f'.//{{{NS}}}t'))
+
+
+# ─── Portada ───────────────────────────────────────────────────────────────────
+
+def set_subtitle(doc, subtitle_text):
+    """Reemplaza 'Colocar nombre aquí' en el párrafo Subtitle de la portada."""
+    for child in doc.element.body:
+        if child.tag.split('}')[-1] != 'p':
+            continue
+        text = get_text_el(child)
+        if 'Colocar' not in text:
+            continue
+        runs = child.findall(f'.//{{{NS}}}r')
+        if runs:
+            # Limpiar todos los <w:t> del primer run y poner el texto nuevo
+            for t_el in runs[0].findall(f'{{{NS}}}t'):
+                runs[0].remove(t_el)
+            t_new = OxmlElement('w:t')
+            t_new.text = subtitle_text
+            t_new.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+            runs[0].append(t_new)
+            # Eliminar runs extra
+            for r in runs[1:]:
+                child.remove(r)
+        else:
+            r = OxmlElement('w:r')
+            t = OxmlElement('w:t')
+            t.text = subtitle_text
+            r.append(t)
+            child.append(r)
+        break
+
+
+def fill_portada_table(doc, fecha, autor):
+    """Rellena FECHA y AUTOR en la tabla de portada (tabla 0)."""
+    tbl = doc.tables[0]
+    for row in tbl.rows:
+        key = row.cells[0].text.strip()
+        val = None
+        if key == 'FECHA':
+            val = fecha
+        elif key == 'AUTOR':
+            val = autor
+        if val is None:
+            continue
+        cell = row.cells[1]
+        # Limpiar runs existentes y poner el valor
+        for p in cell.paragraphs:
+            for run in p.runs:
+                run.text = ''
+            if p.runs:
+                p.runs[0].text = val
+            else:
+                p.add_run(val)
+            break
+
+
+# ─── Tabla de contenido ────────────────────────────────────────────────────────
+
+def add_toc(doc):
+    """Inserta una página de Tabla de Contenido con campo TOC automático."""
+    doc.add_paragraph('Contenido', style='Subtitle')
+
+    p = doc.add_paragraph()
+    run = p.add_run()
+    # Campo TOC de Word: se actualiza al abrir en Word/Drive
+    fld_char_begin = OxmlElement('w:fldChar')
+    fld_char_begin.set(qn('w:fldCharType'), 'begin')
+    fld_char_begin.set(qn('w:dirty'), 'true')
+
+    instr_text = OxmlElement('w:instrText')
+    instr_text.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+    instr_text.text = ' TOC \\o "1-3" \\h \\z \\u '
+
+    fld_char_sep = OxmlElement('w:fldChar')
+    fld_char_sep.set(qn('w:fldCharType'), 'separate')
+
+    fld_char_end = OxmlElement('w:fldChar')
+    fld_char_end.set(qn('w:fldCharType'), 'end')
+
+    run._r.append(fld_char_begin)
+    run._r.append(instr_text)
+    run._r.append(fld_char_sep)
+    run._r.append(fld_char_end)
+
+    # Salto de página al final del TOC
+    p_break = doc.add_paragraph()
+    run_break = p_break.add_run()
+    br = OxmlElement('w:br')
+    br.set(qn('w:type'), 'page')
+    run_break._r.append(br)
+
+
+# ─── Eliminar contenido del template (instrucciones + placeholders) ────────────
+
+def delete_after_portada_table(doc):
+    """Elimina todos los elementos del body después de la tabla de portada."""
+    body = doc.element.body
+    children = list(body)
+    portada_idx = None
+    for i, child in enumerate(children):
+        if child.tag.split('}')[-1] == 'tbl':
+            tds = child.findall(f'.//{{{NS}}}tc')
+            if tds and 'FORMATO' in get_text_el(tds[0]):
+                portada_idx = i
+                break
+    if portada_idx is None:
+        raise RuntimeError("No se encontró la tabla de portada en el template.")
+    for child in children[portada_idx + 1:]:
+        if child.tag.split('}')[-1] != 'sectPr':
+            body.remove(child)
+
+
+# ─── Formato inline ────────────────────────────────────────────────────────────
+
+def add_inline_runs(paragraph, text):
+    """Parsea **bold**, *italic* y `code` y agrega runs al párrafo."""
+    pattern = r'(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|[^*`]+)'
+    for match in re.finditer(pattern, text):
+        seg = match.group(0)
+        if seg.startswith('**') and seg.endswith('**'):
+            run = paragraph.add_run(seg[2:-2])
+            run.bold = True
+        elif seg.startswith('*') and seg.endswith('*') and len(seg) > 2:
+            run = paragraph.add_run(seg[1:-1])
+            run.italic = True
+        elif seg.startswith('`') and seg.endswith('`') and len(seg) > 2:
+            run = paragraph.add_run(seg[1:-1])
+            run.font.name = 'Roboto Mono'
+            run.font.size = Pt(9)
+        elif seg:
+            paragraph.add_run(seg)
+
+
+def add_paragraph(doc, text, style_name, indent=None):
+    p = doc.add_paragraph(style=style_name)
+    if indent:
+        p.paragraph_format.left_indent = indent
+    add_inline_runs(p, text)
+    return p
+
+
+# ─── Bloques de código ─────────────────────────────────────────────────────────
+
+def add_code_block(doc, code_lines):
+    code_text = '\n'.join(code_lines)
+    p = doc.add_paragraph(style='normal')
+    run = p.add_run(code_text)
+    run.font.name = 'Roboto Mono'
+    run.font.size = Pt(8)
+    # Fondo gris claro
+    pPr = p._p.get_or_add_pPr()
+    shd = OxmlElement('w:shd')
+    shd.set(qn('w:val'), 'clear')
+    shd.set(qn('w:color'), 'auto')
+    shd.set(qn('w:fill'), 'F2F2F2')
+    pPr.append(shd)
+    return p
+
+
+def add_mermaid_placeholder(doc, code_lines):
+    p = doc.add_paragraph(style='normal')
+    run = p.add_run('[DIAGRAMA — Renderizar en mermaid.live → descargar PNG → Insertar > Imagen en GDocs]')
+    run.italic = True
+    run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
+    # Código mermaid como referencia, colapsado
+    add_code_block(doc, code_lines)
+
+
+# ─── Tablas markdown → docx ────────────────────────────────────────────────────
+
+def _text_width_twips(doc):
+    """Ancho del área de texto en twips, leído de la sección del template."""
+    s = doc.sections[0]
+    emu = s.page_width - s.left_margin - s.right_margin
+    return max(int(emu / 635), 5040)  # mínimo 5040 twips como fallback
+
+
+def _replace_or_append(parent, tag, new_el):
+    """Elimina el elemento existente con ese tag y agrega el nuevo."""
+    for old in parent.findall(qn(tag)):
+        parent.remove(old)
+    parent.append(new_el)
+
+
+def _setup_table_props(tbl, num_cols, total_w_twips):
+    """Aplica ancho fijo, layout fixed, bordes, padding y tblGrid."""
+    col_w = total_w_twips // num_cols
+    tbl_element = tbl._tbl
+
+    tbl_pr = tbl_element.find(qn('w:tblPr'))
+    if tbl_pr is None:
+        tbl_pr = OxmlElement('w:tblPr')
+        tbl_element.insert(0, tbl_pr)
+
+    # Ancho total fijo — reemplaza el tblW que ya pone doc.add_table()
+    tblW = OxmlElement('w:tblW')
+    tblW.set(qn('w:w'), str(total_w_twips))
+    tblW.set(qn('w:type'), 'dxa')
+    _replace_or_append(tbl_pr, 'w:tblW', tblW)
+
+    # Layout fijo → respeta los anchos de columna definidos
+    tblLayout = OxmlElement('w:tblLayout')
+    tblLayout.set(qn('w:type'), 'fixed')
+    _replace_or_append(tbl_pr, 'w:tblLayout', tblLayout)
+
+    # Bordes
+    tbl_borders = OxmlElement('w:tblBorders')
+    for side in ('top', 'left', 'bottom', 'right', 'insideH', 'insideV'):
+        border = OxmlElement(f'w:{side}')
+        border.set(qn('w:val'), 'single')
+        border.set(qn('w:sz'), '4')
+        border.set(qn('w:space'), '0')
+        border.set(qn('w:color'), '000000')
+        tbl_borders.append(border)
+    _replace_or_append(tbl_pr, 'w:tblBorders', tbl_borders)
+
+    # Padding interno de celdas
+    tbl_cell_mar = OxmlElement('w:tblCellMar')
+    for side, val in (('top', '60'), ('left', '108'), ('bottom', '60'), ('right', '108')):
+        m = OxmlElement(f'w:{side}')
+        m.set(qn('w:w'), val)
+        m.set(qn('w:type'), 'dxa')
+        tbl_cell_mar.append(m)
+    _replace_or_append(tbl_pr, 'w:tblCellMar', tbl_cell_mar)
+
+    # Reemplazar tblLook del template (que tenía firstRow=1) por uno limpio
+    tbl_look = OxmlElement('w:tblLook')
+    tbl_look.set(qn('w:val'), '0000')
+    tbl_look.set(qn('w:firstRow'), '0')
+    tbl_look.set(qn('w:lastRow'), '0')
+    tbl_look.set(qn('w:firstColumn'), '0')
+    tbl_look.set(qn('w:lastColumn'), '0')
+    tbl_look.set(qn('w:noHBand'), '1')
+    tbl_look.set(qn('w:noVBand'), '1')
+    _replace_or_append(tbl_pr, 'w:tblLook', tbl_look)
+
+    # tblGrid: eliminar el que crea doc.add_table() para evitar duplicado
+    existing_grid = tbl_element.find(qn('w:tblGrid'))
+    if existing_grid is not None:
+        tbl_element.remove(existing_grid)
+    tbl_grid = OxmlElement('w:tblGrid')
+    for _ in range(num_cols):
+        gc = OxmlElement('w:gridCol')
+        gc.set(qn('w:w'), str(col_w))
+        tbl_grid.append(gc)
+    pr_idx = list(tbl_element).index(tbl_pr)
+    tbl_element.insert(pr_idx + 1, tbl_grid)
+
+    return col_w
+
+
+def _set_cell_width(cell, col_w):
+    """Fija el ancho de una celda individual."""
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tcW = OxmlElement('w:tcW')
+    tcW.set(qn('w:w'), str(col_w))
+    tcW.set(qn('w:type'), 'dxa')
+    tc_pr.insert(0, tcW)
+
+
+def _reset_para_style(p):
+    """Quita el pStyle explícito del párrafo para que no herede Headings del template."""
+    pPr = p._p.find(qn('w:pPr'))
+    if pPr is not None:
+        for ps in pPr.findall(qn('w:pStyle')):
+            pPr.remove(ps)
+
+
+def add_md_table(doc, table_lines):
+    rows = []
+    for line in table_lines:
+        if re.match(r'^\s*\|[-:| ]+\|\s*$', line):
+            continue  # línea separadora
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        rows.append(cells)
+    if not rows:
+        return
+
+    max_cols = max(len(r) for r in rows)
+    rows = [r + [''] * (max_cols - len(r)) for r in rows]
+
+    tbl = doc.add_table(rows=len(rows), cols=max_cols)
+    tbl.style = 'TableNormal'
+
+    total_w = _text_width_twips(doc)
+    col_w = _setup_table_props(tbl, max_cols, total_w)
+
+    for i, row_data in enumerate(rows):
+        row = tbl.rows[i]
+        for j, cell_text in enumerate(row_data):
+            cell = row.cells[j]
+            _set_cell_width(cell, col_w)
+            p = cell.paragraphs[0]
+            p.clear()
+            _reset_para_style(p)
+            if i == 0:
+                run = p.add_run(cell_text)
+                run.bold = True
+                run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+                tc_pr = cell._tc.get_or_add_tcPr()
+                shd = OxmlElement('w:shd')
+                shd.set(qn('w:val'), 'clear')
+                shd.set(qn('w:color'), 'auto')
+                shd.set(qn('w:fill'), '4D4E4F')
+                tc_pr.append(shd)
+            else:
+                add_inline_runs(p, cell_text)
+
+
+# ─── Control de versiones ──────────────────────────────────────────────────────
+
+def add_version_table(doc, fecha, autor):
+    doc.add_paragraph('Control de versiones', style='Heading 1')
+    tbl = doc.add_table(rows=4, cols=6)
+    tbl.style = 'TableNormal'
+
+    total_w = _text_width_twips(doc)
+    col_w = _setup_table_props(tbl, 6, total_w)
+
+    headers = ['Versión', 'Fecha', 'Autor', 'Tipo de Cambio', 'Descripción del cambio', 'Aprobó']
+    for j, h in enumerate(headers):
+        cell = tbl.rows[0].cells[j]
+        _set_cell_width(cell, col_w)
+        p = cell.paragraphs[0]
+        p.clear()
+        _reset_para_style(p)
+        run = p.add_run(h)
+        run.bold = True
+        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        tc_pr = cell._tc.get_or_add_tcPr()
+        shd = OxmlElement('w:shd')
+        shd.set(qn('w:val'), 'clear')
+        shd.set(qn('w:color'), 'auto')
+        shd.set(qn('w:fill'), '4D4E4F')
+        tc_pr.append(shd)
+    values = ['1.0', fecha, autor, 'Creación', 'Creación del documento.', 'Valdemar Farina Sánchez']
+    for j, val in enumerate(values):
+        cell = tbl.rows[1].cells[j]
+        _set_cell_width(cell, col_w)
+        p = cell.paragraphs[0]
+        p.clear()
+        _reset_para_style(p)
+        p.add_run(val)
+    # Fijar también las filas vacías restantes
+    for i in range(2, 4):
+        for j in range(6):
+            cell = tbl.rows[i].cells[j]
+            _set_cell_width(cell, col_w)
+            p = cell.paragraphs[0]
+            p.clear()
+            _reset_para_style(p)
+
+
+# ─── Parser principal ──────────────────────────────────────────────────────────
+
+def parse_md_content(md_path):
+    """Lee el .md y retorna (metadata_dict, content_lines_desde_primer_##)."""
+    with open(md_path, 'r', encoding='utf-8') as f:
+        lines = f.readlines()
+    lines = [l.rstrip('\n') for l in lines]
+
+    # Extraer metadatos de la tabla de portada
+    meta = {}
+    for line in lines:
+        m = re.match(r'\|\s*\*\*(\w+)\*\*\s*\|\s*([^|]+)\s*\|', line)
+        if m:
+            meta[m.group(1)] = m.group(2).strip()
+
+    # Encontrar primer ## (inicio del contenido real)
+    content_start = 0
+    for i, line in enumerate(lines):
+        if re.match(r'^## ', line):
+            content_start = i
+            break
+
+    return meta, lines[content_start:]
+
+
+# Títulos de portada por tipo de documento
+TITLES = {
+    'REF': 'Reglas de negocio y especificación funcional',
+    'TSG': 'Guía de resolución operativa',
+}
+
+
+def set_title(doc, tipo):
+    """Actualiza el párrafo Title de la portada según el tipo REF/TSG."""
+    title_text = TITLES.get((tipo or '').upper())
+    if not title_text:
+        return
+    # Buscar el último párrafo con estilo Title que tenga texto (el de portada)
+    for child in reversed(list(doc.element.body)):
+        if child.tag.split('}')[-1] != 'p':
+            continue
+        text = get_text_el(child)
+        if not text.strip():
+            continue
+        # Verificar que tiene estilo Title
+        pStyle = child.find(f'.//{{{NS}}}pStyle')
+        if pStyle is not None and 'Title' in (pStyle.get(qn('w:val')) or ''):
+            runs = child.findall(f'.//{{{NS}}}r')
+            if runs:
+                for t_el in runs[0].findall(f'{{{NS}}}t'):
+                    runs[0].remove(t_el)
+                t_new = OxmlElement('w:t')
+                t_new.text = title_text
+                t_new.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+                runs[0].append(t_new)
+                for r in runs[1:]:
+                    child.remove(r)
+            break
+
+
+def should_skip_line(line):
+    """Líneas a ignorar: instrucciones al autor, referencias de archivo, separadores."""
+    if 'Instrucción para el autor' in line:
+        return True
+    if re.match(r'^>\s*\*\*Archivo:\*\*', line):
+        return True
+    if re.match(r'^---+\s*$', line):
+        return True
+    return False
+
+
+def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
+    doc = Document(template_path)
+
+    # Subtitle: si no se pasa, se deriva del nombre del archivo .md (sin extensión)
+    if not subtitle:
+        subtitle = Path(md_path).stem
+
+    # 1. Parsear .md
+    meta, content_lines = parse_md_content(md_path)
+    from datetime import date as _date
+    fecha = meta.get('FECHA', '') or _date.today().strftime('%d/%m/%Y')
+    autor = meta.get('AUTOR', '') or 'Autor'
+
+    # 2. Preparar template: portada intacta, borrar el resto
+    set_title(doc, tipo)
+    set_subtitle(doc, subtitle)
+    fill_portada_table(doc, fecha, autor)
+    delete_after_portada_table(doc)
+
+    # 3. Página de tabla de contenido
+    add_toc(doc)
+
+    # 4. Agregar contenido del .md
+    i = 0
+    skip_version_section = False
+    while i < len(content_lines):
+        line = content_lines[i]
+
+        # Saltar líneas vacías
+        if not line.strip():
+            i += 1
+            continue
+
+        # Saltar líneas de instrucciones o metadatos
+        if should_skip_line(line):
+            i += 1
+            continue
+
+        # Omitir la sección "## Control de versiones" del .md
+        # (la generamos desde el template al final)
+        if re.match(r'^## Control de versiones', line):
+            skip_version_section = True
+            i += 1
+            continue
+        if skip_version_section:
+            i += 1
+            continue
+
+        # Encabezados
+        if re.match(r'^#### ', line):
+            add_paragraph(doc, line[5:].strip(), 'Heading 3')
+            i += 1
+            continue
+        if re.match(r'^### ', line):
+            add_paragraph(doc, line[4:].strip(), 'Heading 2')
+            i += 1
+            continue
+        if re.match(r'^## ', line):
+            add_paragraph(doc, line[3:].strip(), 'Heading 1')
+            i += 1
+            continue
+        if re.match(r'^# ', line):
+            i += 1  # título principal ya está en portada
+            continue
+
+        # Bloques de código
+        if line.startswith('```'):
+            lang = line[3:].strip().lower()
+            code_lines = []
+            i += 1
+            while i < len(content_lines) and not content_lines[i].startswith('```'):
+                code_lines.append(content_lines[i])
+                i += 1
+            i += 1  # cerrar ```
+            if lang == 'mermaid':
+                add_mermaid_placeholder(doc, code_lines)
+            else:
+                add_code_block(doc, code_lines)
+            continue
+
+        # Tablas
+        if line.startswith('|'):
+            table_lines = []
+            while i < len(content_lines) and content_lines[i].startswith('|'):
+                table_lines.append(content_lines[i])
+                i += 1
+            add_md_table(doc, table_lines)
+            continue
+
+        # Blockquotes normales (no instrucciones)
+        if line.startswith('> '):
+            text = line[2:].strip()
+            if text and not should_skip_line(line):
+                p = doc.add_paragraph(style='normal')
+                p.paragraph_format.left_indent = Inches(0.3)
+                add_inline_runs(p, text)
+                for run in p.runs:
+                    if not run.bold and run.font.name != 'Roboto Mono':
+                        run.italic = True
+            i += 1
+            continue
+
+        # Listas con viñetas
+        if re.match(r'^[\-\*] ', line):
+            text = line[2:].strip()
+            p = doc.add_paragraph(style='normal')
+            p.paragraph_format.left_indent = Inches(0.25)
+            p.add_run('• ')
+            add_inline_runs(p, text)
+            i += 1
+            continue
+
+        # Listas numeradas
+        if re.match(r'^\d+\. ', line):
+            text = re.sub(r'^\d+\. ', '', line).strip()
+            p = doc.add_paragraph(style='normal')
+            p.paragraph_format.left_indent = Inches(0.25)
+            add_inline_runs(p, text)
+            i += 1
+            continue
+
+        # Párrafo normal — detectar "Estatus del manual" para marcar dropdown manual
+        if line.strip().startswith('**Estatus del manual:**'):
+            status_val = re.sub(r'\*\*Estatus del manual:\*\*\s*`?', '', line).strip().strip('`')
+            p = doc.add_paragraph(style='Heading 3')
+            p.add_run('Estatus del manual: ').bold = True
+            run_val = p.add_run(status_val)
+            run_val.bold = False
+            run_note = p.add_run('  ⚠ Convertir a menú desplegable en GDocs')
+            run_note.italic = True
+            run_note.font.color.rgb = RGBColor(0x99, 0x99, 0x99)
+            run_note.font.size = Pt(8)
+            i += 1
+            continue
+
+        add_paragraph(doc, line, 'normal')
+        i += 1
+
+    # 4. Tabla de control de versiones al final
+    add_version_table(doc, fecha, autor)
+
+    doc.save(output_path)
+    print(f"✓ Documento generado: {output_path}")
+
+
+# ─── Entry point ───────────────────────────────────────────────────────────────
+
+if __name__ == '__main__':
+    import argparse as _ap
+    _p = _ap.ArgumentParser(description='Convierte .md a .docx formato Ryndem')
+    _p.add_argument('md',       help='Archivo .md de entrada')
+    _p.add_argument('template', help='Plantilla .docx')
+    _p.add_argument('output',   help='Archivo .docx de salida')
+    _p.add_argument('subtitle', nargs='?', default=None, help='Subtítulo de portada')
+    _p.add_argument('--tipo',   default=None, help='Tipo: REF o TSG (detecta título de portada)')
+    _args = _p.parse_args()
+    build_docx(
+        md_path=_args.md,
+        template_path=_args.template,
+        output_path=_args.output,
+        subtitle=_args.subtitle,
+        tipo=_args.tipo,
+    )
