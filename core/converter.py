@@ -83,9 +83,40 @@ def fill_portada_table(doc, fecha, autor):
 
 # ─── Listas con viñetas/numeración reales ──────────────────────────────────────
 
-# numId ya definidos en el numbering.xml de la plantilla Ryndem (9 niveles cada uno)
-LIST_NUM_ID_BULLET = 2   # ●, ○, ■ por nivel
-LIST_NUM_ID_NUMBER = 1   # decimal, lowerLetter, lowerRoman por nivel
+# abstractNumId ya definidos en el numbering.xml de la plantilla Ryndem (9 niveles cada uno)
+ABSTRACT_NUM_ID_BULLET = 2   # ●, ○, ■ por nivel
+ABSTRACT_NUM_ID_NUMBER = 1   # decimal, lowerLetter, lowerRoman por nivel
+
+# Primer numId libre para instancias nuevas — la plantilla ya usa 1-9
+FIRST_DYNAMIC_NUM_ID = 100
+
+
+def allocate_num_id(doc, abstract_num_id, num_state):
+    """Crea una instancia <w:num> nueva que referencia el mismo abstractNumId
+    (mismo formato/símbolos), pero con su propio contador independiente — así
+    cada lista numerada separada por el documento reinicia en 1 en vez de
+    seguir contando donde se quedó la lista anterior (todas compartían numId=1)."""
+    new_id = num_state['next_id']
+    num_state['next_id'] += 1
+    numbering_elm = doc.part.numbering_part.element
+    num_el = OxmlElement('w:num')
+    num_el.set(qn('w:numId'), str(new_id))
+    abstract_ref = OxmlElement('w:abstractNumId')
+    abstract_ref.set(qn('w:val'), str(abstract_num_id))
+    num_el.append(abstract_ref)
+    numbering_elm.append(num_el)
+    return new_id
+
+
+def get_list_num_id(doc, list_type, num_state, occurrence_ids):
+    """Devuelve el numId a usar para el bloque de lista actual — lo reutiliza si
+    ya se asignó uno para este tipo (bullet/number) dentro del mismo bloque
+    contiguo de lista (occurrence_ids), o crea uno nuevo si es el primero."""
+    if list_type not in occurrence_ids:
+        abstract_id = ABSTRACT_NUM_ID_BULLET if list_type == 'bullet' else ABSTRACT_NUM_ID_NUMBER
+        occurrence_ids[list_type] = allocate_num_id(doc, abstract_id, num_state)
+    return occurrence_ids[list_type]
+
 
 def apply_list_numbering(paragraph, num_id, ilvl):
     """Asigna numPr (numId + ilvl) al párrafo para que Word lo trate como lista real,
@@ -110,6 +141,60 @@ def list_level(stack, indent):
     if not stack or indent > stack[-1]:
         stack.append(indent)
     return len(stack) - 1
+
+
+# ─── Callouts / admonitions estilo Obsidian (> [!tipo] Título) ─────────────────
+
+CALLOUT_STYLES = {
+    'note':    {'color': '1F6FEB', 'fill': 'E8F1FF', 'icon': 'ℹ'},
+    'warning': {'color': 'C27A00', 'fill': 'FFF1DA', 'icon': '⚠'},
+    'success': {'color': '1A7F37', 'fill': 'E4F5E9', 'icon': '✓'},
+}
+
+
+def apply_callout_box(paragraph, callout_type, first_line=False):
+    """Aplica borde izquierdo de color + relleno tenue al párrafo, para que las
+    líneas de un mismo callout (título + cuerpo) se vean como una sola caja
+    continua al apilarse sin espacio entre ellas."""
+    style = CALLOUT_STYLES[callout_type]
+    pPr = paragraph._p.get_or_add_pPr()
+    pBdr = OxmlElement('w:pBdr')
+    left = OxmlElement('w:left')
+    left.set(qn('w:val'), 'single')
+    left.set(qn('w:sz'), '24')
+    left.set(qn('w:space'), '6')
+    left.set(qn('w:color'), style['color'])
+    pBdr.append(left)
+    pPr.append(pBdr)
+    shd = OxmlElement('w:shd')
+    shd.set(qn('w:val'), 'clear')
+    shd.set(qn('w:color'), 'auto')
+    shd.set(qn('w:fill'), style['fill'])
+    pPr.append(shd)
+    paragraph.paragraph_format.left_indent = Inches(0.18)
+    # Espaciado cero entre título/cuerpo del mismo callout para que el borde
+    # y el relleno se vean continuos; el callout completo sí separa del resto.
+    paragraph.paragraph_format.space_before = Pt(0) if not first_line else Pt(6)
+    paragraph.paragraph_format.space_after = Pt(0)
+
+
+def add_callout_title(doc, callout_type, title):
+    style = CALLOUT_STYLES[callout_type]
+    p = doc.add_paragraph(style='normal')
+    run = p.add_run(f"{style['icon']} {title}" if title else style['icon'])
+    run.bold = True
+    run.font.color.rgb = RGBColor.from_string(style['color'])
+    apply_callout_box(p, callout_type, first_line=True)
+    return p
+
+
+def add_callout_body(doc, callout_type, text):
+    p = doc.add_paragraph(style='normal')
+    add_inline_runs(p, text)
+    apply_callout_box(p, callout_type, first_line=False)
+    # último párrafo del callout necesita separación del contenido siguiente
+    p.paragraph_format.space_after = Pt(6)
+    return p
 
 
 # ─── Tabla de contenido ────────────────────────────────────────────────────────
@@ -506,6 +591,23 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
     i = 0
     skip_version_section = False
     list_stack = []  # pila de indentaciones para detectar nivel de anidamiento de listas
+    num_state = {'next_id': FIRST_DYNAMIC_NUM_ID}
+    occurrence_num_ids = {}  # numId asignado a este bloque contiguo de lista (bullet/number)
+
+    def reset_list_context():
+        """Boundary fuerte (encabezado/tabla/código): rompe la lista por completo."""
+        list_stack.clear()
+        occurrence_num_ids.clear()
+
+    def reset_indent_context():
+        """Boundary débil (blockquote/callout/párrafo suelto entre items de lista):
+        solo limpia la pila de indentación — el numId de una lista numerada NO se
+        pierde aquí. Un párrafo explicativo entre el paso 15 y el 16 de un mismo
+        flujo no debe reiniciar la numeración (el propio texto sigue en '16.'), pero
+        si el texto vuelve a arrancar en '1.' más abajo, el chequeo de dígito en el
+        bloque de listas numeradas fuerza igual un numId nuevo — ver detección."""
+        list_stack.clear()
+
     while i < len(content_lines):
         line = content_lines[i]
 
@@ -532,17 +634,17 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Encabezados
         if re.match(r'^#### ', line):
-            list_stack.clear()
+            reset_list_context()
             add_paragraph(doc, line[5:].strip(), 'Heading 3')
             i += 1
             continue
         if re.match(r'^### ', line):
-            list_stack.clear()
+            reset_list_context()
             add_paragraph(doc, line[4:].strip(), 'Heading 2')
             i += 1
             continue
         if re.match(r'^## ', line):
-            list_stack.clear()
+            reset_list_context()
             add_paragraph(doc, line[3:].strip(), 'Heading 1')
             i += 1
             continue
@@ -552,7 +654,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Bloques de código
         if line.startswith('```'):
-            list_stack.clear()
+            reset_list_context()
             lang = line[3:].strip().lower()
             code_lines = []
             i += 1
@@ -568,7 +670,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Tablas
         if line.startswith('|'):
-            list_stack.clear()
+            reset_list_context()
             table_lines = []
             while i < len(content_lines) and content_lines[i].startswith('|'):
                 table_lines.append(content_lines[i])
@@ -576,9 +678,31 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
             add_md_table(doc, table_lines)
             continue
 
+        # Callouts estilo Obsidian: > [!note|warning|success] Título
+        m_callout = re.match(r'^> \[!(note|warning|success)\]\s*(.*)$', line)
+        if m_callout:
+            reset_indent_context()
+            callout_type, title = m_callout.group(1), m_callout.group(2).strip()
+            add_callout_title(doc, callout_type, title)
+            i += 1
+            body_lines = []
+            # Tolera tanto "> texto" como ">" pelado (separador de párrafo dentro
+            # del callout) — un editor puede recortar el espacio final de una línea
+            # en blanco y no debe cortar el cuerpo del callout a la mitad.
+            while i < len(content_lines) and re.match(r'^>( |$)', content_lines[i]) and not re.match(r'^> \[!', content_lines[i]):
+                text = content_lines[i][1:].strip()
+                if text:
+                    body_lines.append(text)
+                i += 1
+            for j, body_text in enumerate(body_lines):
+                p = add_callout_body(doc, callout_type, body_text)
+                if j < len(body_lines) - 1:
+                    p.paragraph_format.space_after = Pt(0)
+            continue
+
         # Blockquotes normales (no instrucciones)
         if line.startswith('> '):
-            list_stack.clear()
+            reset_indent_context()
             text = line[2:].strip()
             if text and not should_skip_line(line):
                 p = doc.add_paragraph(style='normal')
@@ -595,26 +719,37 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
         if m_bullet:
             indent, text = len(m_bullet.group(1)), m_bullet.group(2).strip()
             ilvl = list_level(list_stack, indent)
+            num_id = get_list_num_id(doc, 'bullet', num_state, occurrence_num_ids)
             p = doc.add_paragraph(style='normal')
             add_inline_runs(p, text)
-            apply_list_numbering(p, LIST_NUM_ID_BULLET, ilvl)
+            apply_list_numbering(p, num_id, ilvl)
             i += 1
             continue
 
-        # Listas numeradas — mismo esquema de anidamiento que las viñetas
-        m_number = re.match(r'^(\s*)\d+\. (.*)$', line)
+        # Listas numeradas — cada bloque contiguo obtiene su propio numId, así
+        # reinicia en 1 en vez de seguir contando desde la última lista numerada
+        # del documento. Además: si el propio .md reinicia explícitamente en "1."
+        # a nivel top (ilvl 0) — dos listas cortas seguidas sin encabezado entre
+        # ellas, ej. "Cierre:" / "Eliminación:" — se fuerza un numId nuevo aunque
+        # el contexto no se haya limpiado por un boundary débil (blockquote/
+        # párrafo suelto), porque el número escrito es la señal más confiable de
+        # que es una lista distinta, no una continuación.
+        m_number = re.match(r'^(\s*)(\d+)\. (.*)$', line)
         if m_number:
-            indent, text = len(m_number.group(1)), m_number.group(2).strip()
+            indent, digit, text = len(m_number.group(1)), int(m_number.group(2)), m_number.group(3).strip()
             ilvl = list_level(list_stack, indent)
+            if ilvl == 0 and digit == 1 and 'number' in occurrence_num_ids:
+                del occurrence_num_ids['number']
+            num_id = get_list_num_id(doc, 'number', num_state, occurrence_num_ids)
             p = doc.add_paragraph(style='normal')
             add_inline_runs(p, text)
-            apply_list_numbering(p, LIST_NUM_ID_NUMBER, ilvl)
+            apply_list_numbering(p, num_id, ilvl)
             i += 1
             continue
 
         # Párrafo normal — detectar "Estatus del manual" para marcar dropdown manual
         if line.strip().startswith('**Estatus del manual:**'):
-            list_stack.clear()
+            reset_list_context()
             status_val = re.sub(r'\*\*Estatus del manual:\*\*\s*`?', '', line).strip().strip('`')
             p = doc.add_paragraph(style='Heading 3')
             p.add_run('Estatus del manual: ').bold = True
@@ -627,7 +762,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
             i += 1
             continue
 
-        list_stack.clear()
+        reset_indent_context()
         add_paragraph(doc, line, 'normal')
         i += 1
 
