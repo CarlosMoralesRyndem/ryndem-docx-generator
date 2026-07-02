@@ -23,6 +23,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Forzar UTF-8 en stdin/stdout/stderr para evitar errores cp1252 en Windows
+if hasattr(sys.stdin, 'reconfigure'):
+    sys.stdin.reconfigure(encoding='utf-8')
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8')
+
 BASE = Path(__file__).parent
 sys.path.insert(0, str(BASE))
 

@@ -81,6 +81,37 @@ def fill_portada_table(doc, fecha, autor):
             break
 
 
+# ─── Listas con viñetas/numeración reales ──────────────────────────────────────
+
+# numId ya definidos en el numbering.xml de la plantilla Ryndem (9 niveles cada uno)
+LIST_NUM_ID_BULLET = 2   # ●, ○, ■ por nivel
+LIST_NUM_ID_NUMBER = 1   # decimal, lowerLetter, lowerRoman por nivel
+
+def apply_list_numbering(paragraph, num_id, ilvl):
+    """Asigna numPr (numId + ilvl) al párrafo para que Word lo trate como lista real,
+    en vez de insertar el símbolo como texto plano."""
+    pPr = paragraph._p.get_or_add_pPr()
+    numPr = OxmlElement('w:numPr')
+    ilvl_el = OxmlElement('w:ilvl')
+    ilvl_el.set(qn('w:val'), str(ilvl))
+    numId_el = OxmlElement('w:numId')
+    numId_el.set(qn('w:val'), str(num_id))
+    numPr.append(ilvl_el)
+    numPr.append(numId_el)
+    pPr.append(numPr)
+
+
+def list_level(stack, indent):
+    """Calcula el nivel de anidamiento (ilvl) a partir de una pila de indentaciones
+    vistas hasta ahora en la lista actual — tolera anchos de indentación inconsistentes
+    (2, 3 o 4 espacios) en vez de asumir un ancho fijo por nivel."""
+    while stack and indent < stack[-1]:
+        stack.pop()
+    if not stack or indent > stack[-1]:
+        stack.append(indent)
+    return len(stack) - 1
+
+
 # ─── Tabla de contenido ────────────────────────────────────────────────────────
 
 def add_toc(doc):
@@ -474,10 +505,12 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
     # 4. Agregar contenido del .md
     i = 0
     skip_version_section = False
+    list_stack = []  # pila de indentaciones para detectar nivel de anidamiento de listas
     while i < len(content_lines):
         line = content_lines[i]
 
-        # Saltar líneas vacías
+        # Saltar líneas vacías (no rompe una lista en curso — permite items separados
+        # por línea en blanco sin perder el nivel de anidamiento)
         if not line.strip():
             i += 1
             continue
@@ -499,14 +532,17 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Encabezados
         if re.match(r'^#### ', line):
+            list_stack.clear()
             add_paragraph(doc, line[5:].strip(), 'Heading 3')
             i += 1
             continue
         if re.match(r'^### ', line):
+            list_stack.clear()
             add_paragraph(doc, line[4:].strip(), 'Heading 2')
             i += 1
             continue
         if re.match(r'^## ', line):
+            list_stack.clear()
             add_paragraph(doc, line[3:].strip(), 'Heading 1')
             i += 1
             continue
@@ -516,6 +552,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Bloques de código
         if line.startswith('```'):
+            list_stack.clear()
             lang = line[3:].strip().lower()
             code_lines = []
             i += 1
@@ -531,6 +568,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Tablas
         if line.startswith('|'):
+            list_stack.clear()
             table_lines = []
             while i < len(content_lines) and content_lines[i].startswith('|'):
                 table_lines.append(content_lines[i])
@@ -540,6 +578,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
 
         # Blockquotes normales (no instrucciones)
         if line.startswith('> '):
+            list_stack.clear()
             text = line[2:].strip()
             if text and not should_skip_line(line):
                 p = doc.add_paragraph(style='normal')
@@ -551,27 +590,31 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
             i += 1
             continue
 
-        # Listas con viñetas
-        if re.match(r'^[\-\*] ', line):
-            text = line[2:].strip()
+        # Listas con viñetas — soporta anidamiento por indentación (numPr real, no texto)
+        m_bullet = re.match(r'^(\s*)[\-\*] (.*)$', line)
+        if m_bullet:
+            indent, text = len(m_bullet.group(1)), m_bullet.group(2).strip()
+            ilvl = list_level(list_stack, indent)
             p = doc.add_paragraph(style='normal')
-            p.paragraph_format.left_indent = Inches(0.25)
-            p.add_run('• ')
             add_inline_runs(p, text)
+            apply_list_numbering(p, LIST_NUM_ID_BULLET, ilvl)
             i += 1
             continue
 
-        # Listas numeradas
-        if re.match(r'^\d+\. ', line):
-            text = re.sub(r'^\d+\. ', '', line).strip()
+        # Listas numeradas — mismo esquema de anidamiento que las viñetas
+        m_number = re.match(r'^(\s*)\d+\. (.*)$', line)
+        if m_number:
+            indent, text = len(m_number.group(1)), m_number.group(2).strip()
+            ilvl = list_level(list_stack, indent)
             p = doc.add_paragraph(style='normal')
-            p.paragraph_format.left_indent = Inches(0.25)
             add_inline_runs(p, text)
+            apply_list_numbering(p, LIST_NUM_ID_NUMBER, ilvl)
             i += 1
             continue
 
         # Párrafo normal — detectar "Estatus del manual" para marcar dropdown manual
         if line.strip().startswith('**Estatus del manual:**'):
+            list_stack.clear()
             status_val = re.sub(r'\*\*Estatus del manual:\*\*\s*`?', '', line).strip().strip('`')
             p = doc.add_paragraph(style='Heading 3')
             p.add_run('Estatus del manual: ').bold = True
@@ -584,6 +627,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
             i += 1
             continue
 
+        list_stack.clear()
         add_paragraph(doc, line, 'normal')
         i += 1
 
