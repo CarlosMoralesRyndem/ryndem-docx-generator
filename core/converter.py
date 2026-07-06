@@ -146,9 +146,17 @@ def list_level(stack, indent):
 # ─── Callouts / admonitions estilo Obsidian (> [!tipo] Título) ─────────────────
 
 CALLOUT_STYLES = {
-    'note':    {'color': '1F6FEB', 'fill': 'E8F1FF', 'icon': 'ℹ'},
-    'warning': {'color': 'C27A00', 'fill': 'FFF1DA', 'icon': '⚠'},
-    'success': {'color': '1A7F37', 'fill': 'E4F5E9', 'icon': '✓'},
+    'note':      {'color': '1F6FEB', 'fill': 'E8F1FF', 'icon': 'ℹ'},
+    'info':      {'color': '1F6FEB', 'fill': 'E8F1FF', 'icon': 'ℹ'},
+    'warning':   {'color': 'C27A00', 'fill': 'FFF1DA', 'icon': '⚠'},
+    'success':   {'color': '1A7F37', 'fill': 'E4F5E9', 'icon': '✓'},
+    'tip':       {'color': '0E8074', 'fill': 'DFF5F2', 'icon': '✦'},
+    'important': {'color': '8250DF', 'fill': 'F3EDFF', 'icon': '!'},
+    'question':  {'color': 'D97706', 'fill': 'FFF4E5', 'icon': '?'},
+    'danger':    {'color': 'CF222E', 'fill': 'FFEBE9', 'icon': '✗'},
+    'bug':       {'color': 'CF222E', 'fill': 'FFEBE9', 'icon': '✗'},
+    'example':   {'color': '6639BA', 'fill': 'F1ECFA', 'icon': '≡'},
+    'quote':     {'color': '57606A', 'fill': 'F6F8FA', 'icon': '❝'},
 }
 
 
@@ -181,9 +189,13 @@ def apply_callout_box(paragraph, callout_type, first_line=False):
 def add_callout_title(doc, callout_type, title):
     style = CALLOUT_STYLES[callout_type]
     p = doc.add_paragraph(style='normal')
-    run = p.add_run(f"{style['icon']} {title}" if title else style['icon'])
-    run.bold = True
-    run.font.color.rgb = RGBColor.from_string(style['color'])
+    p.add_run(f"{style['icon']} ")
+    if title:
+        # Procesar markdown inline del título (`código`, **negritas**, etc.)
+        add_inline_runs(p, title)
+    for run in p.runs:
+        run.bold = True
+        run.font.color.rgb = RGBColor.from_string(style['color'])
     apply_callout_box(p, callout_type, first_line=True)
     return p
 
@@ -678,11 +690,12 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
             add_md_table(doc, table_lines)
             continue
 
-        # Callouts estilo Obsidian: > [!note|warning|success] Título
-        m_callout = re.match(r'^> \[!(note|warning|success)\]\s*(.*)$', line)
+        # Callouts estilo Obsidian: > [!tipo] Título — tipos definidos en CALLOUT_STYLES
+        m_callout = re.match(
+            r'^> \[!(' + '|'.join(CALLOUT_STYLES) + r')\]\s*(.*)$', line, re.IGNORECASE)
         if m_callout:
             reset_indent_context()
-            callout_type, title = m_callout.group(1), m_callout.group(2).strip()
+            callout_type, title = m_callout.group(1).lower(), m_callout.group(2).strip()
             add_callout_title(doc, callout_type, title)
             i += 1
             body_lines = []
