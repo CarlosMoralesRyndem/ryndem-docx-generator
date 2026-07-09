@@ -28,6 +28,7 @@ Convierte borradores `.md` al formato oficial `.docx` de Ryndem desde la termina
 - **Python 3.8+**
 - **python-docx**
 - **PowerShell 7+** — requerido para `menu.ps1` (no es Windows PowerShell 5.1)
+- **mermaid-cli (`mmdc`)** — opcional, ver [Diagramas Mermaid](#diagramas-mermaid-opcional)
 
 ```bash
 pip install python-docx
@@ -118,13 +119,41 @@ Los metadatos son opcionales — si no están en el archivo se pueden ingresar e
 
 ---
 
+## Diagramas Mermaid (opcional)
+
+Si el conversor encuentra `mmdc` (mermaid-cli) disponible, cada bloque ` ```mermaid ` del `.md` se renderiza a PNG y se inserta como imagen en el `.docx`, seguido del código como referencia (no lo reemplaza). Si `mmdc` no está disponible, o falla al renderizar un diagrama puntual, el conversor **degrada solo — nunca rompe la generación**: deja el placeholder de texto de siempre (*"Renderizar en mermaid.live..."*) para ese diagrama y sigue con el resto del documento. Avisa una sola vez por ejecución en consola cuando esto pasa, no una vez por diagrama.
+
+**Instalación (WSL/Linux):**
+
+```bash
+# Node.js nativo — evita instalar via el npm de Windows si estás en WSL
+# (mmdc necesita Puppeteer + Chromium, que no arrancan bien cruzando WSL/Windows)
+curl -sL -o node.tar.xz https://nodejs.org/dist/v20.20.2/node-v20.20.2-linux-x64.tar.xz
+mkdir -p ~/.local && tar xf node.tar.xz -C ~/.local && rm node.tar.xz
+export PATH="$HOME/.local/node-v20.20.2-linux-x64/bin:$PATH"   # agregar a ~/.zshrc o ~/.bashrc
+
+# mermaid-cli, instalación local persistente (no usar npx efímero — vuelve a
+# descargar Puppeteer/Chromium cada vez)
+npm install --prefix ~/.local/mermaid-tools @mermaid-js/mermaid-cli
+export PATH="$HOME/.local/mermaid-tools/node_modules/.bin:$PATH"
+
+# Librerías de sistema que Chrome headless necesita en una instalación WSL mínima
+sudo apt-get install -y libnspr4 libnss3 libasound2t64
+
+mmdc --version   # debe imprimir la versión sin error
+```
+
+Si no quieres agregarlo al `PATH`, apunta directo con la variable de entorno `MERMAID_CLI_PATH=/ruta/a/mmdc`.
+
+---
+
 ## Ajustes en Google Docs (después de subir a Drive)
 
 | Ajuste | Cómo |
 |--------|------|
 | Actualizar tabla de contenido | Clic derecho → "Actualizar campo" |
 | Menú desplegable "Estatus" | Buscar el placeholder → `Insertar > Desplegable` |
-| Diagramas Mermaid | [mermaid.live](https://mermaid.live) → descargar PNG → insertar imagen |
+| Diagramas Mermaid | Se insertan automático si `mmdc` está instalado (ver arriba). Si el `.docx` trae el placeholder de texto (`mmdc` no disponible o el diagrama falló), renderizar manual en [mermaid.live](https://mermaid.live) → descargar PNG → insertar imagen |
 
 ---
 
@@ -138,3 +167,6 @@ Los metadatos son opcionales — si no están en el archivo se pueden ingresar e
 | Error de parser al ejecutar `menu.ps1` | Estás usando Windows PowerShell 5.1 — instala PowerShell 7 desde https://aka.ms/powershell |
 | No sé qué versión tengo | Ejecuta `$PSVersionTable.PSVersion` en la terminal — debe ser 7.x o mayor |
 | Portada con formato incorrecto | La plantilla debe tener estilo `Subtitle` con texto "Colocar" y tabla con celdas `FECHA`/`AUTOR` |
+| Diagramas Mermaid salen como texto en vez de imagen | `mmdc` no está en el `PATH` (ni en `MERMAID_CLI_PATH`) — revisar consola, el conversor avisa `⚠ mermaid-cli (mmdc) no encontrado` al arrancar. Ver [Diagramas Mermaid](#diagramas-mermaid-opcional) |
+| `error while loading shared libraries: libnspr4.so` / `libnss3.so` / `libasound.so.2` al renderizar Mermaid | Faltan libs de sistema para Chrome headless en WSL — `sudo apt-get install -y libnspr4 libnss3 libasound2t64` |
+| `npx` de mermaid-cli falla con error de módulos ESM (`puppeteer-core`) en WSL | El `npx`/`npm` en `PATH` está resolviendo al Node de Windows (`/mnt/c/Program Files/nodejs`), no al de WSL — instalar Node nativo de WSL y anteponerlo en el `PATH` (ver [Diagramas Mermaid](#diagramas-mermaid-opcional)) |

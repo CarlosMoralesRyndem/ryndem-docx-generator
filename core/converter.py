@@ -9,8 +9,13 @@ Ejemplo:
   python3 md_to_docx.py REF-PQF2-ETL-001_limpio.md "Plantilla REF.docx" salida.docx "Inventario de Jobs SSIS y SQL Agent"
 """
 
+import atexit
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from docx import Document
 from docx.shared import Pt, RGBColor, Inches
@@ -312,11 +317,89 @@ def add_code_block(doc, code_lines):
     return p
 
 
+# ─── Diagramas Mermaid → PNG (opcional, requiere mermaid-cli) ──────────────────
+#
+# Si `mmdc` (@mermaid-js/mermaid-cli) está disponible, cada bloque ```mermaid```
+# se renderiza a PNG y se inserta como imagen, seguido del código como
+# referencia. Si no está disponible (o falla la renderización de un diagrama
+# puntual), se degrada silenciosamente al placeholder de texto de siempre —
+# nunca bloquea la generación del documento por esta característica opcional.
+#
+# Resolución del binario: `MERMAID_CLI_PATH` (env var) > `mmdc` en PATH.
+# Instalación local recomendada (evita el mmdc del sistema/npm de Windows en WSL):
+#   npm install --prefix ~/.local/mermaid-tools @mermaid-js/mermaid-cli
+#   export PATH="$HOME/.local/mermaid-tools/node_modules/.bin:$PATH"
+
+_mermaid_cli_warned = {'done': False}
+_mermaid_tmp_dir = [None]
+_mermaid_render_counter = {'n': 0}
+
+
+def _resolve_mermaid_cli():
+    """Ubica el binario mmdc. Devuelve la ruta o None si no está disponible
+    (avisa una sola vez por proceso, no una vez por diagrama)."""
+    env_path = os.environ.get('MERMAID_CLI_PATH')
+    if env_path and Path(env_path).exists():
+        return env_path
+    found = shutil.which('mmdc')
+    if found:
+        return found
+    if not _mermaid_cli_warned['done']:
+        print('⚠ mermaid-cli (mmdc) no encontrado — los diagramas Mermaid se '
+              'insertan como placeholder de texto. Ver README.md, sección '
+              '"Diagramas Mermaid", para instalarlo.')
+        _mermaid_cli_warned['done'] = True
+    return None
+
+
+def _get_mermaid_tmp_dir():
+    """Directorio temporal compartido para los .mmd/.png de esta ejecución —
+    se limpia solo al terminar el proceso (atexit), no hay que gestionarlo
+    desde build_docx."""
+    if _mermaid_tmp_dir[0] is None:
+        _mermaid_tmp_dir[0] = tempfile.mkdtemp(prefix='generar_docx_mermaid_')
+        atexit.register(shutil.rmtree, _mermaid_tmp_dir[0], ignore_errors=True)
+    return _mermaid_tmp_dir[0]
+
+
+def _render_mermaid_png(code_lines, mmdc_path):
+    """Renderiza un bloque mermaid a PNG vía mmdc. Devuelve la ruta al PNG,
+    o None si falla (sintaxis inválida, timeout, crash del browser, etc.) —
+    el llamador debe degradar al placeholder de texto en ese caso."""
+    tmp_dir = _get_mermaid_tmp_dir()
+    _mermaid_render_counter['n'] += 1
+    n = _mermaid_render_counter['n']
+    mmd_path = os.path.join(tmp_dir, f'diagram_{n:03d}.mmd')
+    png_path = os.path.join(tmp_dir, f'diagram_{n:03d}.png')
+    with open(mmd_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(code_lines) + '\n')
+    try:
+        result = subprocess.run(
+            [mmdc_path, '-i', mmd_path, '-o', png_path, '-b', 'white', '-s', '2'],
+            capture_output=True, text=True, timeout=60,
+        )
+        if result.returncode == 0 and os.path.exists(png_path):
+            return png_path
+        print(f'⚠ No se pudo renderizar el diagrama Mermaid #{n} (mmdc exit '
+              f'{result.returncode}) — se deja el placeholder de texto.')
+    except subprocess.TimeoutExpired:
+        print(f'⚠ Render del diagrama Mermaid #{n} superó 60s — se deja el placeholder de texto.')
+    except Exception as e:
+        print(f'⚠ Error renderizando el diagrama Mermaid #{n} ({e}) — se deja el placeholder de texto.')
+    return None
+
+
 def add_mermaid_placeholder(doc, code_lines):
-    p = doc.add_paragraph(style='normal')
-    run = p.add_run('[DIAGRAMA — Renderizar en mermaid.live → descargar PNG → Insertar > Imagen en GDocs]')
-    run.italic = True
-    run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
+    mmdc_path = _resolve_mermaid_cli()
+    png_path = _render_mermaid_png(code_lines, mmdc_path) if mmdc_path else None
+    if png_path:
+        max_width_in = _text_width_twips(doc) / 1440
+        doc.add_picture(png_path, width=Inches(max_width_in))
+    else:
+        p = doc.add_paragraph(style='normal')
+        run = p.add_run('[DIAGRAMA — Renderizar en mermaid.live → descargar PNG → Insertar > Imagen en GDocs]')
+        run.italic = True
+        run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
     # Código mermaid como referencia, colapsado
     add_code_block(doc, code_lines)
 
@@ -421,12 +504,19 @@ def _reset_para_style(p):
             pPr.remove(ps)
 
 
+_PIPE_ESCAPE_PLACEHOLDER = '\x00PIPE\x00'  # protege "\|" (pipe literal en celda) del split de columnas
+
+
 def add_md_table(doc, table_lines):
     rows = []
     for line in table_lines:
         if re.match(r'^\s*\|[-:| ]+\|\s*$', line):
             continue  # línea separadora
-        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        # `\|` dentro de una celda (ej. `"COMPLETADO" \| "CANCELADO"`) es un pipe
+        # literal, no un separador de columna — protegerlo antes del split.
+        safe_line = line.replace('\\|', _PIPE_ESCAPE_PLACEHOLDER)
+        cells = [c.strip().replace(_PIPE_ESCAPE_PLACEHOLDER, '|')
+                 for c in safe_line.strip().strip('|').split('|')]
         rows.append(cells)
     if not rows:
         return
