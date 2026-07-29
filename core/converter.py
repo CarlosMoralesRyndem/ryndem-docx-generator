@@ -273,11 +273,19 @@ def delete_after_portada_table(doc):
 # ─── Formato inline ────────────────────────────────────────────────────────────
 
 def add_inline_runs(paragraph, text):
-    """Parsea **bold**, *italic* y `code` y agrega runs al párrafo."""
-    pattern = r'(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|[^*`]+)'
+    """Parsea **bold**, *italic* y `code` y agrega runs al párrafo.
+
+    Negrita/itálica no consumen backticks: un `code span` anidado dentro de
+    *itálica* rompe el span de itálica en vez de tragarse los backticks como
+    texto literal (bug previo: dejaba un ` suelto pegado a la palabra). El
+    último alternativo del patrón (un asterisco o backtick suelto) evita que
+    quede sin pareja y se pierda silenciosamente — se emite tal cual como
+    texto plano.
+    """
+    pattern = r'(\*\*[^*`]+\*\*|\*[^*`]+\*|`[^`]+`|[^*`]+|[*`])'
     for match in re.finditer(pattern, text):
         seg = match.group(0)
-        if seg.startswith('**') and seg.endswith('**'):
+        if seg.startswith('**') and seg.endswith('**') and len(seg) > 4:
             run = paragraph.add_run(seg[2:-2])
             run.bold = True
         elif seg.startswith('*') and seg.endswith('*') and len(seg) > 2:
@@ -301,19 +309,54 @@ def add_paragraph(doc, text, style_name, indent=None):
 
 # ─── Bloques de código ─────────────────────────────────────────────────────────
 
-def add_code_block(doc, code_lines):
+# Acento visual por lenguaje: (fondo, borde izquierdo). No es syntax highlighting
+# real (tokenizar por lenguaje implicaría sumar una dependencia tipo pygments) —
+# es una señal ligera para distinguir de un vistazo el tipo de bloque sin salir
+# del texto monoespaciado plano que ya usa el resto del documento.
+LANG_ACCENTS = {
+    'csharp':     ('E8F0FE', '4A86E8'),  # azul — C#/.NET
+    'cs':         ('E8F0FE', '4A86E8'),
+    'json':       ('E9F7EF', '27AE60'),  # verde
+    'sql':        ('FDF2E3', 'E67E22'),  # naranja
+    'bash':       ('EFEFEF', '555555'),  # gris oscuro — shell
+    'sh':         ('EFEFEF', '555555'),
+    'shell':      ('EFEFEF', '555555'),
+    'powershell': ('EFEFEF', '555555'),
+    'ps1':        ('EFEFEF', '555555'),
+    'yaml':       ('FBEEF9', '8E44AD'),  # morado
+    'yml':        ('FBEEF9', '8E44AD'),
+    'xml':        ('FDECEA', 'C0392B'),  # rojo
+    'html':       ('FDECEA', 'C0392B'),
+    'mermaid':    ('E8F0FE', '4A86E8'),  # azul, igual que csharp (referencia de diagrama)
+}
+DEFAULT_ACCENT = ('F2F2F2', None)  # gris claro sin borde — comportamiento previo
+
+
+def add_code_block(doc, code_lines, lang=None):
     code_text = '\n'.join(code_lines)
     p = doc.add_paragraph(style='normal')
     run = p.add_run(code_text)
     run.font.name = 'Roboto Mono'
     run.font.size = Pt(8)
-    # Fondo gris claro
+
+    fill, border_color = LANG_ACCENTS.get((lang or '').lower(), DEFAULT_ACCENT)
     pPr = p._p.get_or_add_pPr()
     shd = OxmlElement('w:shd')
     shd.set(qn('w:val'), 'clear')
     shd.set(qn('w:color'), 'auto')
-    shd.set(qn('w:fill'), 'F2F2F2')
+    shd.set(qn('w:fill'), fill)
     pPr.append(shd)
+
+    if border_color:
+        pBdr = OxmlElement('w:pBdr')
+        left = OxmlElement('w:left')
+        left.set(qn('w:val'), 'single')
+        left.set(qn('w:sz'), '18')
+        left.set(qn('w:space'), '4')
+        left.set(qn('w:color'), border_color)
+        pBdr.append(left)
+        pPr.append(pBdr)
+
     return p
 
 
@@ -401,7 +444,7 @@ def add_mermaid_placeholder(doc, code_lines):
         run.italic = True
         run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
     # Código mermaid como referencia, colapsado
-    add_code_block(doc, code_lines)
+    add_code_block(doc, code_lines, lang='mermaid')
 
 
 # ─── Tablas markdown → docx ────────────────────────────────────────────────────
@@ -767,7 +810,7 @@ def build_docx(md_path, template_path, output_path, subtitle=None, tipo=None):
             if lang == 'mermaid':
                 add_mermaid_placeholder(doc, code_lines)
             else:
-                add_code_block(doc, code_lines)
+                add_code_block(doc, code_lines, lang=lang)
             continue
 
         # Tablas
