@@ -170,3 +170,30 @@ Si no quieres agregarlo al `PATH`, apunta directo con la variable de entorno `ME
 | Diagramas Mermaid salen como texto en vez de imagen | `mmdc` no está en el `PATH` (ni en `MERMAID_CLI_PATH`) — revisar consola, el conversor avisa `⚠ mermaid-cli (mmdc) no encontrado` al arrancar. Ver [Diagramas Mermaid](#diagramas-mermaid-opcional) |
 | `error while loading shared libraries: libnspr4.so` / `libnss3.so` / `libasound.so.2` al renderizar Mermaid | Faltan libs de sistema para Chrome headless en WSL — `sudo apt-get install -y libnspr4 libnss3 libasound2t64` |
 | `npx` de mermaid-cli falla con error de módulos ESM (`puppeteer-core`) en WSL | El `npx`/`npm` en `PATH` está resolviendo al Node de Windows (`/mnt/c/Program Files/nodejs`), no al de WSL — instalar Node nativo de WSL y anteponerlo en el `PATH` (ver [Diagramas Mermaid](#diagramas-mermaid-opcional)) |
+
+---
+
+## Cómo contribuir / sugerir cambios
+
+La rama `main` está protegida: nadie puede subir cambios directo, todo pasa por **Pull Request**.
+
+1. Clona el repo (o crea una rama si ya tienes acceso de escritura):
+   ```bash
+   git clone https://github.com/CarlosMoralesRyndem/ryndem-docx-generator.git
+   cd ryndem-docx-generator
+   git checkout -b nombre-de-tu-cambio
+   ```
+2. Haz tus ajustes y confirma los cambios:
+   ```bash
+   git add .
+   git commit -m "Describe brevemente el cambio"
+   git push origin nombre-de-tu-cambio
+   ```
+3. Abre el Pull Request hacia `main`:
+   ```bash
+   gh pr create --base main --title "Título del cambio" --body "Descripción de qué y por qué"
+   ```
+   O desde la web: entra al repo → **Pull requests** → **New pull request**.
+4. El PR necesita al menos **1 aprobación** antes de poder mergearse. Todos los cambios a `main` quedan sujetos a revisión.
+
+Si no tienes acceso de escritura al repo, haz un **fork**, trabaja ahí, y abre el Pull Request desde tu fork hacia `CarlosMoralesRyndem/ryndem-docx-generator:main`.
